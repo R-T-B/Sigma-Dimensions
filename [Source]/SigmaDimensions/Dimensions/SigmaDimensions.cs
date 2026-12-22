@@ -50,7 +50,7 @@ namespace SigmaDimensionsPlugin
                 }
 
                 // All PQSCity2 mods
-                PQSCity2[] cities2 = body.GetComponentsInChildren<PQSCity2>(true);
+                PQSCity2[] cities2 = System.Array.FindAll(body.GetComponentsInChildren<PQSCity2>(true), c => !TerrainFixer.IsHolder(c));
 
                 for (int j = 0; j < cities2?.Length; j++)
                 {
@@ -61,7 +61,7 @@ namespace SigmaDimensionsPlugin
                 }
 
                 TerrainFixer.Pose[] unscaled2 = System.Array.ConvertAll(cities2, TerrainFixer.GetPose);
-                terrain?.FixCoastalSites(cities2, c => ExcludeList.Contains(c) || IsGrouped(c));
+                terrain?.FixPositions(cities2, c => ExcludeList.Contains(c) || IsGrouped(c));
 
                 for (int j = 0; j < cities2?.Length; j++)
                 {

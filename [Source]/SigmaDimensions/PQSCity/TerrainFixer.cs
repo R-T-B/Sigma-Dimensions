@@ -21,6 +21,9 @@ namespace SigmaDimensionsPlugin
         const int shoreSteps = 60;
         const int shoreDirections = 72;
 
+        // Whatever is closer than this to a launch site on the unscaled planet is a part of it (meters)
+        const double launchSiteRadius = 500;
+
         // Points along each side of a building where the ground is compared
         const int groundSamples = 7;
 
@@ -110,76 +113,114 @@ namespace SigmaDimensionsPlugin
         }
 
         /// <summary>
-        /// Moves the sites that stand on a coast, so that they are as far from the shore as on the unscaled planet.
-        /// Everything that shares a center moves together.
+        /// Whether a site only holds other sites that place themselves, such as the buildings of Glacier Lake. The game
+        /// leaves it at the center of the planet, where the positions of the sites in it are relative to the planet.
+        /// </summary>
+        internal static bool IsHolder(PQSCity2 city)
+        {
+            return !city.PositioningCompleted && !city.OrientateOnStart && !city.OrientateOnPostSetup && city.GetComponentsInChildren<PQSCity2>(true).Length > 1;
+        }
+
+        /// <summary>
+        /// Moves the parts of a launch site that have their own coordinates back to their distance from it on the
+        /// unscaled planet, and moves sites that have the shore running through them back to their distance from it.
         /// </summary>
         /// <param name="isGrouped">Whether a site belongs to a group, which has settings for its position</param>
-        internal void FixCoastalSites(PQSCity2[] cities, Predicate<PQSCity2> isGrouped)
+        internal void FixPositions(PQSCity2[] cities, Predicate<PQSCity2> isGrouped)
         {
-            if (!body.ocean)
+            // The first one of each site is its center
+            List<List<PQSCity2>> sites = new List<List<PQSCity2>>();
+            PQSCity2[] free = Array.FindAll(cities, c => !isGrouped(c) && IsOnSphere(c));
+
+            foreach (PQSCity2 city in Array.FindAll(free, IsLaunchSite))
             {
-                return;
+                sites.Add(new List<PQSCity2> { city });
             }
 
-            List<List<PQSCity2>> sites = new List<List<PQSCity2>>();
-
-            for (int i = 0; i < cities.Length; i++)
+            foreach (PQSCity2 city in Array.FindAll(free, c => !IsLaunchSite(c)))
             {
-                if (isGrouped(cities[i]) || !IsOnSphere(cities[i]))
-                {
-                    continue;
-                }
-
-                Vector3d up = GetPose(cities[i]).up;
-                List<PQSCity2> site = sites.Find(s => (GetPose(s[0]).up - up).magnitude * pqs.radius < 1);
+                List<PQSCity2> site = sites.Find(s => IsLaunchSite(s[0]) && UnscaledDistance(s[0], city) < launchSiteRadius);
 
                 if (site == null)
                 {
                     sites.Add(site = new List<PQSCity2>());
                 }
 
-                site.Add(cities[i]);
+                site.Add(city);
             }
 
             for (int i = 0; i < sites.Count; i++)
             {
-                // Sites that shape the terrain bring their own ground with them
-                if (sites[i].TrueForAll(c => c.snapToSurface && !c.setOnWaterSurface && c.GetComponents<PQSMod>().Length == 1))
+                FixPosition(sites[i]);
+            }
+        }
+
+        void FixPosition(List<PQSCity2> site)
+        {
+            Pose center = GetPose(site[0]);
+            Vector3d up = center.up;
+
+            // Sites that shape the terrain bring their own ground with them, and with it their own shore
+            if (body.ocean && site.TrueForAll(c => c.snapToSurface && !c.setOnWaterSurface && c.GetComponents<PQSMod>().Length == 1))
+            {
+                if (FindShore(center, GetFootprint(site), out Vector3d direction, out double distance))
                 {
-                    FixCoastalSite(sites[i]);
+                    // It was distance / resize, in a site that has been resized by resizeBuildings since
+                    double slide = distance * (1 - resizeBuildings / resize);
+                    up = (up * pqs.radius + direction * slide).normalized;
+                    UnityEngine.Debug.Log("[SigmaLog SD]: Moved " + site[0].name + " by " + slide.ToString("F1") + " m, to " + (distance - slide).ToString("F1") + " m from the shore");
+                }
+            }
+
+            for (int i = 0; i < site.Count; i++)
+            {
+                Vector3d old = GetPose(site[i]).up;
+                Vector3d moved = (up + (old - center.up) * (resizeBuildings / resize)).normalized;
+
+                if ((moved - old).magnitude * pqs.radius > 0.01)
+                {
+                    SetCoordinates(site[i], moved);
                 }
             }
         }
 
-        void FixCoastalSite(List<PQSCity2> site)
+        // The area that all parts of a site cover on the unscaled planet, in the coordinates of the first one
+        Footprint GetFootprint(List<PQSCity2> site)
         {
-            float reach = 0;
+            Pose center = GetPose(site[0]);
+            QuaternionD toCenter = QuaternionD.Inverse(center.rotation);
+            Footprint footprint = Footprint.Empty;
+            footprint.Add(Vector2.zero);
 
             for (int i = 0; i < site.Count; i++)
             {
-                Footprint footprint = Footprint.Of(site[i].transform, Matrix4x4.identity);
-                reach = Mathf.Max(reach, footprint.Reach);
+                Pose pose = GetPose(site[i]);
+                Vector3d offset = (pose.up - center.up) * pqs.radius / resize;
+                Footprint part = Footprint.Of(site[i].transform, Matrix4x4.identity);
+
+                for (int j = 0; part.HasSize && j < 4; j++)
+                {
+                    Vector3d corner = new Vector3d((j & 1) == 0 ? part.min.x : part.max.x, 0, (j & 2) == 0 ? part.min.y : part.max.y);
+                    Vector3d point = toCenter * (offset + pose.rotation * corner);
+                    footprint.Add(new Vector2((float)point.x, (float)point.z));
+                }
             }
 
-            Pose pose = GetPose(site[0]);
-
-            if (reach <= 0 || !FindShore(pose, reach * resize, out Vector3d direction, out double distance))
-            {
-                return;
-            }
-
-            // The distance was distance / resize, in a site that has been resized by resizeBuildings since
-            double slide = distance * (1 - resizeBuildings / resize);
-            Vector3d up = (pose.up * pqs.radius + direction * slide).normalized;
-
-            for (int i = 0; i < site.Count; i++)
-            {
-                SetCoordinates(site[i], up);
-                UnityEngine.Debug.Log("[SigmaLog SD]: Moved " + site[i].name + " by " + slide.ToString("F1") + " m, to " + (distance - slide).ToString("F1") + " m from the shore");
-            }
+            return footprint;
         }
 
-        bool FindShore(Pose pose, double reach, out Vector3d direction, out double distance)
+        double UnscaledDistance(PQSCity2 a, PQSCity2 b)
+        {
+            return (GetPose(a).up - GetPose(b).up).magnitude * pqs.radius / resize;
+        }
+
+        static bool IsLaunchSite(PQSCity2 city)
+        {
+            return city.launchSite != null && city.launchSite.pqsCity2 == city;
+        }
+
+        // The nearest shore to the center of a site, as far as its footprint goes
+        bool FindShore(Pose pose, Footprint footprint, out Vector3d direction, out double distance)
         {
             bool dry = Altitude(pose.up) >= 0;
             direction = Vector3d.zero;
@@ -190,6 +231,7 @@ namespace SigmaDimensionsPlugin
                 double angle = 2 * Math.PI * i / shoreDirections;
                 double x = Math.Sin(angle);
                 double z = Math.Cos(angle);
+                double reach = footprint.DistanceToEdge(x, z) * resize;
 
                 for (int j = 1; j <= shoreSteps && reach * (j - 1) / shoreSteps < distance; j++)
                 {
@@ -231,7 +273,7 @@ namespace SigmaDimensionsPlugin
 
         /// <summary>
         /// Raises or lowers each building of a site by itself, so that it stands as deep in the ground as on the
-        /// unscaled planet. Sites with a single building are placed by their center and need no correction.
+        /// unscaled planet. A single building that stands on the center of its site needs no correction.
         /// </summary>
         /// <param name="city">The site, in its final position</param>
         /// <param name="unscaled">The pose that the site was authored for</param>
@@ -245,7 +287,9 @@ namespace SigmaDimensionsPlugin
 
             List<Building> buildings = GetBuildings(city.transform, out Matrix4x4 toCity);
 
-            if (buildings.FindAll(b => b.footprint.HasSize).Count < 2)
+            List<Building> solid = buildings.FindAll(b => b.footprint.HasSize);
+
+            if (solid.Count == 0 || (solid.Count == 1 && solid[0].footprint.HasCenter))
             {
                 return;
             }
@@ -351,10 +395,18 @@ namespace SigmaDimensionsPlugin
             city.lon = Math.Atan2(up.z, up.x) * 180 / Math.PI;
         }
 
-        // The position of a site is relative to its parent, so only a direct child of the sphere is where it says it is
+        // The game sets the position of a site relative to its parent, which is right only if nothing between the site
+        // and the sphere has a position of its own
         bool IsOnSphere(PQSSurfaceObject city)
         {
-            return city.transform.parent == pqs.transform;
+            Transform parent = city.transform.parent;
+
+            while (parent != null && parent != pqs.transform && parent.localPosition == Vector3.zero && parent.localRotation == Quaternion.identity && parent.localScale == Vector3.one)
+            {
+                parent = parent.parent;
+            }
+
+            return parent == pqs.transform;
         }
 
         static bool FollowsGround(PQSSurfaceObject city)
@@ -395,12 +447,21 @@ namespace SigmaDimensionsPlugin
 
             internal bool HasSize => max.x > min.x || max.y > min.y;
 
-            // Distance of the farthest corner from the center of the site
-            internal float Reach => HasSize ? new Vector2(Mathf.Max(Mathf.Abs(min.x), Mathf.Abs(max.x)), Mathf.Max(Mathf.Abs(min.y), Mathf.Abs(max.y))).magnitude : 0;
+            internal bool HasCenter => min.x <= 0 && max.x >= 0 && min.y <= 0 && max.y >= 0;
+
+            internal static Footprint Empty => new Footprint { min = Vector2.one * float.MaxValue, max = Vector2.one * float.MinValue };
+
+            // From the center of the site, which has to be in the footprint
+            internal double DistanceToEdge(double x, double z)
+            {
+                double alongX = x > 0 ? max.x / x : x < 0 ? min.x / x : double.MaxValue;
+                double alongZ = z > 0 ? max.y / z : z < 0 ? min.y / z : double.MaxValue;
+                return Math.Min(alongX, alongZ);
+            }
 
             internal static Footprint Of(Transform root, Matrix4x4 rootToCity)
             {
-                Footprint footprint = new Footprint { min = Vector2.one * float.MaxValue, max = Vector2.one * float.MinValue };
+                Footprint footprint = Empty;
                 footprint.Add(root, rootToCity);
                 return footprint;
             }
@@ -416,8 +477,7 @@ namespace SigmaDimensionsPlugin
                     {
                         Vector3 corner = mesh.bounds.center + Vector3.Scale(mesh.bounds.extents, new Vector3((i & 1) * 2 - 1, (i & 2) - 1, (i & 4) / 2 - 1));
                         Vector3 point = toCity.MultiplyPoint3x4(corner);
-                        min = Vector2.Min(min, new Vector2(point.x, point.z));
-                        max = Vector2.Max(max, new Vector2(point.x, point.z));
+                        Add(new Vector2(point.x, point.z));
                     }
                 }
 
@@ -431,6 +491,12 @@ namespace SigmaDimensionsPlugin
                         Add(child, toCity * LocalMatrix(child));
                     }
                 }
+            }
+
+            internal void Add(Vector2 point)
+            {
+                min = Vector2.Min(min, point);
+                max = Vector2.Max(max, point);
             }
 
             internal bool Touches(Footprint other)
