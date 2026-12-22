@@ -31,6 +31,10 @@ namespace SigmaDimensionsPlugin
                 // Excluded mods
                 List<object> ExcludeList = body.Has("ExcludedPQSCityMods") ? body.Get<List<object>>("ExcludedPQSCityMods") : new List<object>();
 
+                // Terrain that no longer has the shape that the sites were built for
+                TerrainFixer terrain = TerrainFixer.IsNeeded(body, resize, landscape, resizeBuildings) ? new TerrainFixer(body, resize, landscape, resizeBuildings) : null;
+                terrain?.FixLaunchSiteAreas();
+
                 // All PQSCity mods
                 PQSCity[] cities = body.GetComponentsInChildren<PQSCity>(true);
 
@@ -38,8 +42,10 @@ namespace SigmaDimensionsPlugin
                 {
                     if (!ExcludeList.Contains(cities[j]))
                     {
+                        TerrainFixer.Pose unscaled = TerrainFixer.GetPose(cities[j]);
                         CityFixer(cities[j]);
                         cities[j].Orientate();
+                        terrain?.FixBuildings(cities[j], unscaled);
                     }
                 }
 
@@ -50,11 +56,28 @@ namespace SigmaDimensionsPlugin
                 {
                     if (!ExcludeList.Contains(cities2[j]))
                     {
+                        terrain?.Reset(cities2[j]);
+                    }
+                }
+
+                TerrainFixer.Pose[] unscaled2 = System.Array.ConvertAll(cities2, TerrainFixer.GetPose);
+                terrain?.FixCoastalSites(cities2, c => ExcludeList.Contains(c) || IsGrouped(c));
+
+                for (int j = 0; j < cities2?.Length; j++)
+                {
+                    if (!ExcludeList.Contains(cities2[j]))
+                    {
                         City2Fixer(cities2[j]);
                         cities2[j].Orientate();
+                        terrain?.FixBuildings(cities2[j], unscaled2[j]);
                     }
                 }
             }
+        }
+
+        bool IsGrouped(object mod)
+        {
+            return body.Has("PQSCityGroups") && body.Get<Dictionary<object, Vector3>>("PQSCityGroups").ContainsKey(mod);
         }
 
         void CityFixer(PQSCity city)
